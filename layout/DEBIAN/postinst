@@ -1,0 +1,30 @@
+#!/bin/sh
+# Upgrade cleanup: older builds shipped a DebDirect helper app
+# (desktop icon) and debug logs; both are gone now. Remove the
+# old app and log/status files, then refresh LaunchServices.
+UICACHE=""
+for c in /var/jb/usr/bin/uicache /usr/bin/uicache "$(command -v uicache 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then UICACHE="$c"; break; fi
+done
+if [ -z "$UICACHE" ]; then
+    for c in /var/containers/Bundle/Application/.jbroot-*/usr/bin/uicache \
+             /private/var/containers/Bundle/Application/.jbroot-*/usr/bin/uicache; do
+        if [ -x "$c" ]; then UICACHE="$c"; break; fi
+    done
+fi
+for app in /var/jb/Applications/DebDirect.app \
+           /Applications/DebDirect.app \
+           /var/containers/Bundle/Application/.jbroot-*/Applications/DebDirect.app \
+           /private/var/containers/Bundle/Application/.jbroot-*/Applications/DebDirect.app; do
+    case "$app" in *'*'*) continue;; esac
+    if [ -d "$app" ]; then
+        [ -n "$UICACHE" ] && "$UICACHE" -u "$app" 2>/dev/null
+        rm -rf "$app" 2>/dev/null
+    fi
+done
+rm -f /var/mobile/Library/Preferences/AirDropDeb2Sileo-debug.log \
+      /var/mobile/Library/AirDropDeb2Sileo/debug.log \
+      /var/tmp/AirDropDeb2Sileo-debug.log \
+      /var/mobile/Library/Preferences/com.ntonia.airdropdeb2sileo.status.*.plist 2>/dev/null
+[ -n "$UICACHE" ] && "$UICACHE" -a 2>/dev/null
+exit 0

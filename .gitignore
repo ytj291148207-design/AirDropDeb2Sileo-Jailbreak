@@ -1,0 +1,7 @@
+dist/
+build/
+.theos/
+icons-candidates/
+icons-candidates-v2/
+helper/
+*.deb
