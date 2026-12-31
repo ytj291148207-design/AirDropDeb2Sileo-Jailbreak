@@ -1,4 +1,4 @@
-# 隔空投送直达Sileo
+# 隔空投送兼容Sileo
 
 隔空投送deb文件可选择sileo打开。
 
@@ -35,8 +35,8 @@ App Store 选项和「需要使用 App Store 中的 App」提示一并去掉。
 
 ## 图标
 
-包内占位图标，夕熙定概念「隔空投送把文件丢进 Sileo」，
-候选图在 icons-candidates-v2/，选定后换上重打。
+夕熙定版图标（青绿底白立方体），
+512×512 PNG 打进包，control Icon 指向包内图标。
 
 ## 构建
 

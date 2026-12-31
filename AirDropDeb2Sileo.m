@@ -1,4 +1,4 @@
-// AirDropDeb2Sileo （隔空投送直达Sileo) — AirDrop-received .deb
+// AirDropDeb2Sileo （隔空投送兼容Sileo) — AirDrop-received .deb
 // files can be opened in Sileo's install page from the accept
 // prompt. No settings, no helper app, no log files, always on.
 // iOS 15.0–17.3.1, rootless + RootHide.
@@ -426,8 +426,15 @@ static BOOL ADInstallHooks(void) {
 // (same source also builds the sharingd dylib).
 
 static NSMutableSet *gADSeenDebs = nil;
+// Landed .deb path -> @{attempts, dueTick, verifying}. An entry is
+// only dropped after Sileo is seen frontmost or retries run out;
+// the old code marked entries seen before opening, so one failed
+// open silently ate the transfer until a userspace restart.
+static NSMutableDictionary *gADPendingDebs = nil;
 static NSTimer *gADWatchTimer = nil;
 static int gADWatchTicks = 0;
+static BOOL gADOpenedAny = NO;
+static BOOL gADFallbackDone = NO;
 static BOOL gADAlertHooked = NO;
 
 static id ADSend0(id obj, const char *selName) {
@@ -442,6 +449,7 @@ static id ADSend0(id obj, const char *selName) {
 static NSArray *ADLandingDirs(void) {
     return @[
         @"/var/mobile/Downloads",
+        @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads",
         @"/var/mobile/Library/Mobile Documents",
         @"/var/mobile/Documents",
     ];
@@ -460,45 +468,167 @@ static void ADScanDebs(NSMutableSet *into) {
             NSString *path = [dir stringByAppendingPathComponent:rel];
             NSDictionary *attrs = [fm attributesOfItemAtPath:path
                                                        error:nil];
-            [into addObject:[NSString stringWithFormat:@"%@|%@",
-                             path, attrs[NSFileModificationDate]]];
+            [into addObject:[NSString stringWithFormat:@"%@|%@|%@",
+                             path, attrs[NSFileModificationDate],
+                             attrs[NSFileSize]]];
         }
     }
 }
 
+// Copy the landed file somewhere Sileo can always read; the Files
+// landing spot may be iCloud-backed or moved away under us.
+static NSString *ADStageDebCopy(NSString *path) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = @"/var/mobile/Library/AirDropDeb2Sileo/Incoming";
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    NSString *dest = [dir stringByAppendingPathComponent:
+                      path.lastPathComponent];
+    [fm removeItemAtPath:dest error:nil];
+    if ([fm copyItemAtPath:path toPath:dest error:nil]) return dest;
+    return path;
+}
+
+// Second open route when the LSOpenOperation silently goes
+// nowhere: original openURL:withApplication: straight to Sileo.
+static BOOL ADOpenDebViaWorkspace(NSURL *url) {
+    Class wsClass = objc_getClass("LSApplicationWorkspace");
+    id ws = ADSend0(wsClass, "defaultWorkspace");
+    if (!ws || !gOrigOpenURLWithApp) return NO;
+    @try {
+        return gOrigOpenURLWithApp(ws,
+            sel_registerName("openURL:withApplication:"),
+            url, kADSileoBundleID);
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+static BOOL ADTryOpenDeb(NSString *path, int attempt) {
+    NSString *staged = ADStageDebCopy(path);
+    NSURL *url = [NSURL fileURLWithPath:staged];
+    Class wsClass = objc_getClass("LSApplicationWorkspace");
+    id ws = ADSend0(wsClass, "defaultWorkspace");
+    if (attempt % 2 == 0) {
+        if (ws && ADOpenDebInSileo(ws, url, nil)) return YES;
+        return ADOpenDebViaWorkspace(url);
+    }
+    if (ADOpenDebViaWorkspace(url)) return YES;
+    return ws && ADOpenDebInSileo(ws, url, nil);
+}
+
+// Bundle ID of the frontmost app, or nil if it cannot be read.
+static NSString *ADFrontmostBundleID(void) {
+    @try {
+        Class sbClass = objc_getClass("SpringBoard");
+        id app = ADSend0(sbClass, "sharedApplication");
+        id front = ADSend0(app, "_accessibilityFrontMostApplication");
+        NSString *bid = ADSend0(front, "bundleIdentifier");
+        if ([bid isKindOfClass:[NSString class]]) return bid;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 static void ADWatchTick(void) {
+    gADWatchTicks++;
     NSMutableSet *now = [NSMutableSet set];
     ADScanDebs(now);
     NSMutableSet *fresh = [now mutableCopy];
     [fresh minusSet:gADSeenDebs ?: [NSSet set]];
     for (NSString *entry in fresh) {
         NSString *path = [entry componentsSeparatedByString:@"|"].firstObject;
-        Class wsClass = objc_getClass("LSApplicationWorkspace");
-        id ws = ADSend0(wsClass, "defaultWorkspace");
-        if (ws) ADOpenDebInSileo(ws, [NSURL fileURLWithPath:path], nil);
         [gADSeenDebs addObject:entry];
+        if (!gADPendingDebs[path]) {
+            gADPendingDebs[path] = [@{
+                @"attempts": @0, @"dueTick": @(gADWatchTicks),
+                @"verifying": @NO,
+            } mutableCopy];
+        }
     }
-    if (++gADWatchTicks > 360) { // ~3 min at 0.5s
+    // Snapshot race / same-name overwrite fallback: nothing landed
+    // fresh after 20s, take the newest .deb touched in the last
+    // 3 minutes instead of giving up on the transfer.
+    if (!gADFallbackDone && !gADOpenedAny &&
+        gADPendingDebs.count == 0 && gADWatchTicks >= 40) {
+        gADFallbackDone = YES;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *newest = nil;
+        NSDate *newestDate = nil;
+        for (NSString *entry in now) {
+            NSString *path =
+                [entry componentsSeparatedByString:@"|"].firstObject;
+            NSDate *date = [fm attributesOfItemAtPath:path error:nil]
+                               [NSFileModificationDate];
+            if (date && [date timeIntervalSinceNow] > -180 &&
+                (!newestDate || [date compare:newestDate] ==
+                                     NSOrderedDescending)) {
+                newest = path;
+                newestDate = date;
+            }
+        }
+        if (newest) {
+            gADPendingDebs[newest] = [@{
+                @"attempts": @0, @"dueTick": @(gADWatchTicks),
+                @"verifying": @NO,
+            } mutableCopy];
+        }
+    }
+    for (NSString *path in [gADPendingDebs.allKeys copy]) {
+        NSMutableDictionary *state = gADPendingDebs[path];
+        if (gADWatchTicks < [state[@"dueTick"] intValue]) continue;
+        int attempts = [state[@"attempts"] intValue];
+        if ([state[@"verifying"] boolValue]) {
+            NSString *front = ADFrontmostBundleID();
+            if ([front isEqualToString:kADSileoBundleID] ||
+                attempts >= 4) {
+                [gADPendingDebs removeObjectForKey:path];
+                continue;
+            }
+            // Open call claimed success but Sileo never came
+            // forward: retry on the other route, up to 4 attempts.
+            state[@"verifying"] = @NO;
+            state[@"dueTick"] = @(gADWatchTicks);
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            [gADPendingDebs removeObjectForKey:path];
+            continue;
+        }
+        BOOL sent = ADTryOpenDeb(path, attempts);
+        state[@"attempts"] = @(attempts + 1);
+        gADOpenedAny = YES;
+        if (sent) {
+            state[@"verifying"] = @YES;
+            state[@"dueTick"] = @(gADWatchTicks + 5); // verify in 2.5s
+        } else {
+            state[@"dueTick"] = @(gADWatchTicks + 6); // retry in 3s
+        }
+    }
+    if (gADWatchTicks > 600) { // ~5 min at 0.5s
         [gADWatchTimer invalidate];
         gADWatchTimer = nil;
+        [gADPendingDebs removeAllObjects];
     }
 }
 
+// Synchronous arm: snapshot BEFORE the accept action runs, so a
+// fast landing can never slip into the baseline unseen. The old
+// dispatch_async arm raced the accept it was supposed to watch.
 static void ADArmLandingWatch(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gADSeenDebs) gADSeenDebs = [NSMutableSet set];
-        [gADSeenDebs removeAllObjects];
-        ADScanDebs(gADSeenDebs);
-        gADWatchTicks = 0;
-        [gADWatchTimer invalidate];
-        Class timerClass = objc_getClass("NSTimer");
-        SEL sel = sel_registerName(
-            "scheduledTimerWithTimeInterval:repeats:block:");
-        if (timerClass && [timerClass respondsToSelector:sel]) {
-            gADWatchTimer = ((id (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-                timerClass, sel, 0.5, YES, ^(id t) { ADWatchTick(); });
-        }
-    });
+    if (!gADSeenDebs) gADSeenDebs = [NSMutableSet set];
+    if (!gADPendingDebs) gADPendingDebs = [NSMutableDictionary dictionary];
+    [gADSeenDebs removeAllObjects];
+    [gADPendingDebs removeAllObjects];
+    ADScanDebs(gADSeenDebs);
+    gADWatchTicks = 0;
+    gADOpenedAny = NO;
+    gADFallbackDone = NO;
+    [gADWatchTimer invalidate];
+    gADWatchTimer = nil;
+    Class timerClass = objc_getClass("NSTimer");
+    SEL sel = sel_registerName(
+        "scheduledTimerWithTimeInterval:repeats:block:");
+    if (timerClass && [timerClass respondsToSelector:sel]) {
+        gADWatchTimer = ((id (*)(id, SEL, double, BOOL, id))objc_msgSend)(
+            timerClass, sel, 0.5, YES, ^(id t) { ADWatchTick(); });
+    }
 }
 
 // Invoke a UIAlertAction's handler block (private _handler ivar).

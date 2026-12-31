@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build 隔空投送直达Sileo 1.0.0 rootless + roothide debs.
+# Build 隔空投送兼容Sileo 1.0.0 rootless + roothide debs.
 # Package = two tweak dylibs (DebDirectSB hooks the SpringBoard
 # AirDrop prompt, DebDirectSharing hooks sharingd LS entry points).
 # No helper app, no desktop icon, no debug log.
@@ -66,11 +66,11 @@ chmod 755 "$STAGE/DEBIAN/postinst"
 find "$STAGE" -type d -exec chmod 755 {} +
 
 mkdir -p "$PROJ/dist"
-ROOTLESS="$PROJ/dist/隔空投送直达Sileo-1.0.0-rootless.deb"
+ROOTLESS="$PROJ/dist/隔空投送兼容Sileo-1.0.0-rootless.deb"
 dpkg-deb -Zgzip --root-owner-group -b "$STAGE" "$ROOTLESS"
 
 # --- roothide repack (strips /var/jb, arch iphoneos-arm64e)
-ROOTIDE="$PROJ/dist/隔空投送直达Sileo-1.0.0-roothide.deb"
+ROOTIDE="$PROJ/dist/隔空投送兼容Sileo-1.0.0-roothide.deb"
 PATH="$THEOS/toolchain/linux/iphone/bin:$PATH" \
     "$PROJ/roothide-repack.sh" "$ROOTLESS" "$ROOTIDE"
 

@@ -1,5 +1,5 @@
 Package: com.ntonia.airdropdeb2sileo
-Name: 隔空投送直达Sileo
+Name: 隔空投送兼容Sileo
 Version: 1.0.0
 Architecture: iphoneos-arm64
 Description: 隔空投送deb文件可选择sileo打开
