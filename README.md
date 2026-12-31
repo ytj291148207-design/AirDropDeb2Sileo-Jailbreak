@@ -36,7 +36,9 @@ App Store 选项和「需要使用 App Store 中的 App」提示一并去掉。
 ## 图标
 
 夕熙定版图标（青绿底白立方体），
-512×512 PNG 打进包，control Icon 指向包内图标。
+512×512 PNG 打进包，control Icon 指向仓库 raw 直链
+https://raw.githubusercontent.com/ytj291148207-design/AirDropDeb2Sileo-Jailbreak/main/icon.png
+（Sileo 不认包内 file:// 本地图标，双包同此直链）。
 
 ## 构建
 
