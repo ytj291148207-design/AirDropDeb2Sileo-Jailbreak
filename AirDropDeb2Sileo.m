@@ -426,15 +426,14 @@ static BOOL ADInstallHooks(void) {
 // (same source also builds the sharingd dylib).
 
 static NSMutableSet *gADSeenDebs = nil;
-// Landed .deb path -> @{attempts, dueTick, verifying}. An entry is
-// only dropped after Sileo is seen frontmost or retries run out;
-// the old code marked entries seen before opening, so one failed
-// open silently ate the transfer until a userspace restart.
+// Landed .deb path -> state dict. Entries are queued, never cleared
+// by a later prompt: the old arm wiped pending/seen on every tap,
+// so a second AirDrop (or a re-tap) silently ate the first file.
 static NSMutableDictionary *gADPendingDebs = nil;
 static NSTimer *gADWatchTimer = nil;
 static int gADWatchTicks = 0;
-static BOOL gADOpenedAny = NO;
-static BOOL gADFallbackDone = NO;
+static int gADAwaitingLandings = 0; // Sileo taps not yet matched to a file
+static int gADArmTick = 0;          // tick of the oldest unmatched tap
 static BOOL gADAlertHooked = NO;
 
 static id ADSend0(id obj, const char *selName) {
@@ -502,19 +501,6 @@ static BOOL ADOpenDebViaWorkspace(NSURL *url) {
     } @catch (__unused NSException *e) { return NO; }
 }
 
-static BOOL ADTryOpenDeb(NSString *path, int attempt) {
-    NSString *staged = ADStageDebCopy(path);
-    NSURL *url = [NSURL fileURLWithPath:staged];
-    Class wsClass = objc_getClass("LSApplicationWorkspace");
-    id ws = ADSend0(wsClass, "defaultWorkspace");
-    if (attempt % 2 == 0) {
-        if (ws && ADOpenDebInSileo(ws, url, nil)) return YES;
-        return ADOpenDebViaWorkspace(url);
-    }
-    if (ADOpenDebViaWorkspace(url)) return YES;
-    return ws && ADOpenDebInSileo(ws, url, nil);
-}
-
 // Bundle ID of the frontmost app, or nil if it cannot be read.
 static NSString *ADFrontmostBundleID(void) {
     @try {
@@ -527,28 +513,112 @@ static NSString *ADFrontmostBundleID(void) {
     return nil;
 }
 
+// Pull Sileo to the foreground right away so the user sees the tap
+// did something, instead of staring at the home screen while the
+// file lands. Three routes, first that claims success wins.
+static BOOL ADLaunchSileo(void) {
+    if ([ADFrontmostBundleID() isEqualToString:kADSileoBundleID])
+        return YES;
+    @try {
+        Class wsClass = objc_getClass("LSApplicationWorkspace");
+        id ws = ADSend0(wsClass, "defaultWorkspace");
+        SEL sel = sel_registerName("openApplicationWithBundleID:");
+        if (ws && [ws respondsToSelector:sel] &&
+            ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel,
+                                                  kADSileoBundleID))
+            return YES;
+    } @catch (__unused NSException *e) {}
+    @try {
+        Class sbClass = objc_getClass("SpringBoard");
+        id app = ADSend0(sbClass, "sharedApplication");
+        SEL sel = sel_registerName(
+            "launchApplicationWithIdentifier:suspended:");
+        if (app && [app respondsToSelector:sel] &&
+            ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(
+                app, sel, kADSileoBundleID, NO))
+            return YES;
+    } @catch (__unused NSException *e) {}
+    @try {
+        Class wsClass = objc_getClass("LSApplicationWorkspace");
+        id ws = ADSend0(wsClass, "defaultWorkspace");
+        if (ws && gOrigOpenURL)
+            return gOrigOpenURL(ws, sel_registerName("openURL:"),
+                                [NSURL URLWithString:@"sileo://"]);
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+// Tell the user plainly when delivery finally gives up; the file
+// itself is already saved by the Files accept path, never swallowed.
+static void ADNotifyFailure(void) {
+    @try {
+        Class alertClass = objc_getClass("UIAlertController");
+        Class actionClass = objc_getClass("UIAlertAction");
+        Class sbClass = objc_getClass("SpringBoard");
+        id app = ADSend0(sbClass, "sharedApplication");
+        id window = ADSend0(app, "keyWindow");
+        id root = ADSend0(window, "rootViewController");
+        if (!alertClass || !actionClass || !root) return;
+        SEL makeSel = sel_registerName(
+            "alertControllerWithTitle:message:preferredStyle:");
+        id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+            alertClass, makeSel, @"隔空投送兼容Sileo",
+            @"没能把 deb 交给 Sileo，文件已保存，可在“文件”里找到。",
+            1);
+        SEL actSel = sel_registerName("actionWithTitle:style:handler:");
+        id ok = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+            actionClass, actSel, @"好", 0, nil);
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            alert, sel_registerName("addAction:"), ok);
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+            root,
+            sel_registerName("presentViewController:animated:completion:"),
+            alert, YES, nil);
+    } @catch (__unused NSException *e) {}
+}
+
+static BOOL ADTryOpenDeb(NSString *stagedPath, int attempt) {
+    NSURL *url = [NSURL fileURLWithPath:stagedPath];
+    Class wsClass = objc_getClass("LSApplicationWorkspace");
+    id ws = ADSend0(wsClass, "defaultWorkspace");
+    if (attempt % 2 == 0) {
+        if (ws && ADOpenDebInSileo(ws, url, nil)) return YES;
+        return ADOpenDebViaWorkspace(url);
+    }
+    if (ADOpenDebViaWorkspace(url)) return YES;
+    return ws && ADOpenDebInSileo(ws, url, nil);
+}
+
+static void ADQueueDeb(NSString *path) {
+    if (gADPendingDebs[path]) return;
+    gADPendingDebs[path] = [@{
+        @"attempts": @0, @"dueTick": @(gADWatchTicks),
+        @"verifying": @NO, @"lastSize": @(-1), @"stableTicks": @0,
+        @"staged": @"", @"sentCount": @0,
+    } mutableCopy];
+    if (gADAwaitingLandings > 0) gADAwaitingLandings--;
+}
+
 static void ADWatchTick(void) {
     gADWatchTicks++;
     NSMutableSet *now = [NSMutableSet set];
     ADScanDebs(now);
     NSMutableSet *fresh = [now mutableCopy];
     [fresh minusSet:gADSeenDebs ?: [NSSet set]];
+    // Only claim fresh files while a Sileo tap is unmatched;
+    // otherwise this is unrelated .deb traffic, leave it alone.
+    // Claim the whole batch: one prompt can carry several .debs.
+    BOOL claiming = gADAwaitingLandings > 0;
     for (NSString *entry in fresh) {
         NSString *path = [entry componentsSeparatedByString:@"|"].firstObject;
         [gADSeenDebs addObject:entry];
-        if (!gADPendingDebs[path]) {
-            gADPendingDebs[path] = [@{
-                @"attempts": @0, @"dueTick": @(gADWatchTicks),
-                @"verifying": @NO,
-            } mutableCopy];
-        }
+        if (claiming) ADQueueDeb(path);
     }
-    // Snapshot race / same-name overwrite fallback: nothing landed
-    // fresh after 20s, take the newest .deb touched in the last
-    // 3 minutes instead of giving up on the transfer.
-    if (!gADFallbackDone && !gADOpenedAny &&
-        gADPendingDebs.count == 0 && gADWatchTicks >= 40) {
-        gADFallbackDone = YES;
+    // Snapshot race / same-name overwrite fallback: a tap is still
+    // unmatched after 20s, take the newest .deb touched in the
+    // last 3 minutes instead of giving up on the transfer.
+    if (gADAwaitingLandings > 0 && gADPendingDebs.count == 0 &&
+        gADWatchTicks - gADArmTick >= 40) {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *newest = nil;
         NSDate *newestDate = nil;
@@ -564,12 +634,8 @@ static void ADWatchTick(void) {
                 newestDate = date;
             }
         }
-        if (newest) {
-            gADPendingDebs[newest] = [@{
-                @"attempts": @0, @"dueTick": @(gADWatchTicks),
-                @"verifying": @NO,
-            } mutableCopy];
-        }
+        if (newest) ADQueueDeb(newest);
+        else gADArmTick = gADWatchTicks; // keep waiting, re-check in 20s
     }
     for (NSString *path in [gADPendingDebs.allKeys copy]) {
         NSMutableDictionary *state = gADPendingDebs[path];
@@ -577,58 +643,118 @@ static void ADWatchTick(void) {
         int attempts = [state[@"attempts"] intValue];
         if ([state[@"verifying"] boolValue]) {
             NSString *front = ADFrontmostBundleID();
-            if ([front isEqualToString:kADSileoBundleID] ||
-                attempts >= 4) {
+            BOOL sileoFront =
+                [front isEqualToString:kADSileoBundleID];
+            // Delivered: Sileo frontmost after a sent open. If the
+            // frontmost read is unavailable, three sent opens is
+            // enough evidence; do not loop forever re-presenting
+            // the install page. The old code burned its 4 attempts
+            // in ~10s and dropped the entry even when the open was
+            // merely queued behind the prompt dismissal.
+            if ((sileoFront && [state[@"sentCount"] intValue] > 0) ||
+                (!front && [state[@"sentCount"] intValue] >= 3)) {
                 [gADPendingDebs removeObjectForKey:path];
                 continue;
             }
-            // Open call claimed success but Sileo never came
-            // forward: retry on the other route, up to 4 attempts.
+            if (attempts >= 12) {
+                [gADPendingDebs removeObjectForKey:path];
+                ADNotifyFailure();
+                continue;
+            }
             state[@"verifying"] = @NO;
             state[@"dueTick"] = @(gADWatchTicks);
         }
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if (!attrs) {
             [gADPendingDebs removeObjectForKey:path];
             continue;
         }
-        BOOL sent = ADTryOpenDeb(path, attempts);
+        // Wait for the copy to finish: opening a half-written .deb
+        // makes Sileo reject it silently, which looked exactly
+        // like "tapped Sileo, nothing happened". Require the size
+        // to hold steady for two ticks (1s) before first open.
+        long long size = [attrs[NSFileSize] longLongValue];
+        if ([state[@"sentCount"] intValue] == 0) {
+            if (size > 0 && size == [state[@"lastSize"] longLongValue])
+                state[@"stableTicks"] =
+                    @([state[@"stableTicks"] intValue] + 1);
+            else
+                state[@"stableTicks"] = @0;
+            state[@"lastSize"] = @(size);
+            if ([state[@"stableTicks"] intValue] < 2) {
+                state[@"dueTick"] = @(gADWatchTicks + 1);
+                continue;
+            }
+        }
+        // Stage once; re-staging on every retry deleted the copy
+        // out from under a Sileo that was still reading it.
+        NSString *staged = state[@"staged"];
+        if (staged.length == 0) {
+            staged = ADStageDebCopy(path);
+            state[@"staged"] = staged;
+        }
+        // Sileo should already be foreground from the tap; if it
+        // fell behind (dismiss animation, busy SpringBoard), pull
+        // it forward again before handing over the file.
+        if (![ADFrontmostBundleID() isEqualToString:kADSileoBundleID])
+            ADLaunchSileo();
+        BOOL sent = ADTryOpenDeb(staged, attempts);
         state[@"attempts"] = @(attempts + 1);
-        gADOpenedAny = YES;
         if (sent) {
+            state[@"sentCount"] = @([state[@"sentCount"] intValue] + 1);
             state[@"verifying"] = @YES;
-            state[@"dueTick"] = @(gADWatchTicks + 5); // verify in 2.5s
+            state[@"dueTick"] = @(gADWatchTicks + 4); // verify in 2s
+        } else if (attempts + 1 >= 12) {
+            [gADPendingDebs removeObjectForKey:path];
+            ADNotifyFailure();
         } else {
             state[@"dueTick"] = @(gADWatchTicks + 6); // retry in 3s
         }
     }
-    if (gADWatchTicks > 600) { // ~5 min at 0.5s
+    // Stop when nothing is queued or awaited, or after ~5 minutes.
+    if ((gADPendingDebs.count == 0 && gADAwaitingLandings == 0) ||
+        gADWatchTicks > 600) {
+        if (gADWatchTicks > 600 &&
+            (gADPendingDebs.count > 0 || gADAwaitingLandings > 0))
+            ADNotifyFailure();
         [gADWatchTimer invalidate];
         gADWatchTimer = nil;
         [gADPendingDebs removeAllObjects];
+        gADAwaitingLandings = 0;
+        gADWatchTicks = 0;
     }
 }
 
-// Synchronous arm: snapshot BEFORE the accept action runs, so a
-// fast landing can never slip into the baseline unseen. The old
-// dispatch_async arm raced the accept it was supposed to watch.
+// Arm on a Sileo tap: snapshot BEFORE the accept action runs so a
+// fast landing cannot slip into the baseline, queue behind any
+// earlier transfer instead of wiping it, and pull Sileo forward
+// immediately (slight delay so the prompt dismissal and accept
+// registration are not fighting the launch).
 static void ADArmLandingWatch(void) {
     if (!gADSeenDebs) gADSeenDebs = [NSMutableSet set];
     if (!gADPendingDebs) gADPendingDebs = [NSMutableDictionary dictionary];
-    [gADSeenDebs removeAllObjects];
-    [gADPendingDebs removeAllObjects];
-    ADScanDebs(gADSeenDebs);
-    gADWatchTicks = 0;
-    gADOpenedAny = NO;
-    gADFallbackDone = NO;
-    [gADWatchTimer invalidate];
-    gADWatchTimer = nil;
-    Class timerClass = objc_getClass("NSTimer");
-    SEL sel = sel_registerName(
-        "scheduledTimerWithTimeInterval:repeats:block:");
-    if (timerClass && [timerClass respondsToSelector:sel]) {
-        gADWatchTimer = ((id (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-            timerClass, sel, 0.5, YES, ^(id t) { ADWatchTick(); });
+    NSMutableSet *baseline = [NSMutableSet set];
+    ADScanDebs(baseline);
+    [gADSeenDebs unionSet:baseline];
+    if (gADAwaitingLandings == 0) gADArmTick = gADWatchTicks;
+    gADAwaitingLandings++;
+    if (!gADWatchTimer) {
+        gADWatchTicks = 0;
+        gADArmTick = 0;
+        Class timerClass = objc_getClass("NSTimer");
+        SEL sel = sel_registerName(
+            "scheduledTimerWithTimeInterval:repeats:block:");
+        if (timerClass && [timerClass respondsToSelector:sel]) {
+            gADWatchTimer = ((id (*)(id, SEL, double, BOOL, id))objc_msgSend)(
+                timerClass, sel, 0.5, YES, ^(id t) { ADWatchTick(); });
+        }
     }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        ADLaunchSileo();
+    });
 }
 
 // Invoke a UIAlertAction's handler block (private _handler ivar).
