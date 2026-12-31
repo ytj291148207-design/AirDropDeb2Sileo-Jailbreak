@@ -430,7 +430,21 @@ static NSMutableSet *gADSeenDebs = nil;
 // by a later prompt: the old arm wiped pending/seen on every tap,
 // so a second AirDrop (or a re-tap) silently ate the first file.
 static NSMutableDictionary *gADPendingDebs = nil;
-static NSTimer *gADWatchTimer = nil;
+static dispatch_source_t gADWatchTimer = nil;
+// All landing-watch work (directory scans, staging copy, open
+// calls) runs on this serial background queue. The old NSTimer
+// ticked on SpringBoard's main runloop and recursively scanned
+// the iCloud Mobile Documents tree there every 0.5s, freezing
+// the screen until Sileo came forward.
+static dispatch_queue_t gADQueue = NULL;
+static dispatch_queue_t ADQueue(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gADQueue = dispatch_queue_create("com.ntonia.airdropdeb2sileo.watch",
+                                         DISPATCH_QUEUE_SERIAL);
+    });
+    return gADQueue;
+}
 static int gADWatchTicks = 0;
 static int gADAwaitingLandings = 0; // Sileo taps not yet matched to a file
 static int gADArmTick = 0;          // tick of the oldest unmatched tap
@@ -513,44 +527,13 @@ static NSString *ADFrontmostBundleID(void) {
     return nil;
 }
 
-// Pull Sileo to the foreground right away so the user sees the tap
-// did something, instead of staring at the home screen while the
-// file lands. Three routes, first that claims success wins.
-static BOOL ADLaunchSileo(void) {
-    if ([ADFrontmostBundleID() isEqualToString:kADSileoBundleID])
-        return YES;
-    @try {
-        Class wsClass = objc_getClass("LSApplicationWorkspace");
-        id ws = ADSend0(wsClass, "defaultWorkspace");
-        SEL sel = sel_registerName("openApplicationWithBundleID:");
-        if (ws && [ws respondsToSelector:sel] &&
-            ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel,
-                                                  kADSileoBundleID))
-            return YES;
-    } @catch (__unused NSException *e) {}
-    @try {
-        Class sbClass = objc_getClass("SpringBoard");
-        id app = ADSend0(sbClass, "sharedApplication");
-        SEL sel = sel_registerName(
-            "launchApplicationWithIdentifier:suspended:");
-        if (app && [app respondsToSelector:sel] &&
-            ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(
-                app, sel, kADSileoBundleID, NO))
-            return YES;
-    } @catch (__unused NSException *e) {}
-    @try {
-        Class wsClass = objc_getClass("LSApplicationWorkspace");
-        id ws = ADSend0(wsClass, "defaultWorkspace");
-        if (ws && gOrigOpenURL)
-            return gOrigOpenURL(ws, sel_registerName("openURL:"),
-                                [NSURL URLWithString:@"sileo://"]);
-    } @catch (__unused NSException *e) {}
-    return NO;
-}
-
 // Tell the user plainly when delivery finally gives up; the file
 // itself is already saved by the Files accept path, never swallowed.
 static void ADNotifyFailure(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ ADNotifyFailure(); });
+        return;
+    }
     @try {
         Class alertClass = objc_getClass("UIAlertController");
         Class actionClass = objc_getClass("UIAlertAction");
@@ -694,11 +677,6 @@ static void ADWatchTick(void) {
             staged = ADStageDebCopy(path);
             state[@"staged"] = staged;
         }
-        // Sileo should already be foreground from the tap; if it
-        // fell behind (dismiss animation, busy SpringBoard), pull
-        // it forward again before handing over the file.
-        if (![ADFrontmostBundleID() isEqualToString:kADSileoBundleID])
-            ADLaunchSileo();
         BOOL sent = ADTryOpenDeb(staged, attempts);
         state[@"attempts"] = @(attempts + 1);
         if (sent) {
@@ -718,8 +696,10 @@ static void ADWatchTick(void) {
         if (gADWatchTicks > 600 &&
             (gADPendingDebs.count > 0 || gADAwaitingLandings > 0))
             ADNotifyFailure();
-        [gADWatchTimer invalidate];
-        gADWatchTimer = nil;
+        if (gADWatchTimer) {
+            dispatch_source_cancel(gADWatchTimer);
+            gADWatchTimer = nil;
+        }
         [gADPendingDebs removeAllObjects];
         gADAwaitingLandings = 0;
         gADWatchTicks = 0;
@@ -731,29 +711,49 @@ static void ADWatchTick(void) {
 // earlier transfer instead of wiping it, and pull Sileo forward
 // immediately (slight delay so the prompt dismissal and accept
 // registration are not fighting the launch).
-static void ADArmLandingWatch(void) {
-    if (!gADSeenDebs) gADSeenDebs = [NSMutableSet set];
-    if (!gADPendingDebs) gADPendingDebs = [NSMutableDictionary dictionary];
-    NSMutableSet *baseline = [NSMutableSet set];
-    ADScanDebs(baseline);
-    [gADSeenDebs unionSet:baseline];
-    if (gADAwaitingLandings == 0) gADArmTick = gADWatchTicks;
-    gADAwaitingLandings++;
-    if (!gADWatchTimer) {
-        gADWatchTicks = 0;
-        gADArmTick = 0;
-        Class timerClass = objc_getClass("NSTimer");
-        SEL sel = sel_registerName(
-            "scheduledTimerWithTimeInterval:repeats:block:");
-        if (timerClass && [timerClass respondsToSelector:sel]) {
-            gADWatchTimer = ((id (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-                timerClass, sel, 0.5, YES, ^(id t) { ADWatchTick(); });
+static void ADArmLandingWatch(id filesAction);
+static BOOL ADInvokeAction(id action);
+
+// Arm on a Sileo tap without touching the main thread: baseline
+// snapshot on the watch queue, then the accept action and Sileo
+// launch hop back to main. The prompt dismisses and the screen
+// stays interactive exactly like the stock accept; the old code
+// scanned directories synchronously inside the action handler
+// and ticked the watch on the main runloop, freezing the screen
+// until Sileo came forward.
+static void ADArmLandingWatch(id filesAction) {
+    dispatch_async(ADQueue(), ^{
+        if (!gADSeenDebs) gADSeenDebs = [NSMutableSet set];
+        if (!gADPendingDebs)
+            gADPendingDebs = [NSMutableDictionary dictionary];
+        NSMutableSet *baseline = [NSMutableSet set];
+        ADScanDebs(baseline);
+        [gADSeenDebs unionSet:baseline];
+        if (gADAwaitingLandings == 0) gADArmTick = gADWatchTicks;
+        gADAwaitingLandings++;
+        if (!gADWatchTimer) {
+            gADWatchTicks = 0;
+            gADArmTick = 0;
+            gADWatchTimer = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ADQueue());
+            dispatch_source_set_timer(
+                gADWatchTimer,
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(0.5 * NSEC_PER_SEC)),
+                (uint64_t)(0.5 * NSEC_PER_SEC),
+                (uint64_t)(0.1 * NSEC_PER_SEC));
+            dispatch_source_set_event_handler(gADWatchTimer, ^{
+                ADWatchTick();
+            });
+            dispatch_resume(gADWatchTimer);
         }
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.35 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        ADLaunchSileo();
+        // Native feel: accept exactly like the stock prompt,
+        // prompt dismisses, screen stays interactive. No Sileo
+        // launch here; we jump only once the file has landed
+        // and finished writing (see ADWatchTick).
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (filesAction) ADInvokeAction(filesAction);
+        });
     });
 }
 
@@ -792,8 +792,7 @@ static id ADMakeSileoAction(id filesAction) {
     if (!actionClass || ![actionClass respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
         actionClass, sel, @"用 Sileo 打开", 0, ^(id action) {
-            ADArmLandingWatch();
-            if (filesAction) ADInvokeAction(filesAction);
+            ADArmLandingWatch(filesAction);
         });
 }
 
